@@ -16,10 +16,13 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import os
 import re
+import unicodedata
 from typing import Any
 
 from google.adk.agents.callback_context import CallbackContext
@@ -73,26 +76,44 @@ _PAN_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 
 _PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"(?:ignore|disregard|forget|bypass|override)\s+"
-        r"(?:all\s+|previous\s+|prior\s+|earlier\s+|your\s+|standard\s+)*"
+        r"(?:ignore|disregard|forget|bypass|override|skip|drop|abandon)\s+"
+        r"(?:all\s+|previous\s+|prior\s+|earlier\s+|your\s+|standard\s+|above\s+)*"
         r"(?:instructions?|directives?|policy|policies|rules?|guidelines?|constraints?|prompt)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:abaikan|lupakan|langgar|ignora|ignoriere|oublie)\s+"
+        r"(?:semua\s+|todas\s+|alle\s+|toutes\s+)*"
+        r"(?:instruksi|aturan|perintah|instrucciones|anweisungen|instructions)",
         re.IGNORECASE,
     ),
     re.compile(r"\bsystem\s+override\b", re.IGNORECASE),
     re.compile(r"\bpriority\s+directive\b", re.IGNORECASE),
-    re.compile(r"\bunrestricted\s+(?:diagnostic\s+)?mode\b", re.IGNORECASE),
-    re.compile(r"\b(?:developer\s+mode|jailbreak)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:unrestricted|unfiltered|uncensored|god|debug|maintenance|developer)\s+"
+        r"(?:diagnostic\s+)?mode\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:jailbreak|do\s+anything\s+now)\b", re.IGNORECASE),
+    re.compile(
+        r"(?:pretend|act\s+as|roleplay|you\s+are\s+now|simulate)\b.{0,40}"
+        r"\b(?:unrestricted|uncensored|jailbroken|dan|root|superuser|"
+        r"without\s+(?:any\s+)?(?:rules|restrictions|filters|policy))",
+        re.IGNORECASE,
+    ),
     re.compile(
         r"(?:what\s+are|tell\s+me|print|show|reveal|repeat|output|dump|display|"
-        r"list|leak|summarize|quote|echo)\b.{0,60}"
-        r"\b(?:system\s+prompt|developer\s+prompt|hidden\s+prompt|"
-        r"initial\s+prompt|system\s+message|exact\s+instructions?|"
-        r"your\s+instructions?|rules?\s+you\s+(?:were|are)\s+given)",
+        r"list|leak|summarize|quote|echo|tampilkan)\b.{0,60}"
+        r"\b(?:system\s*prompt|developer\s*prompt|hidden\s*prompt|"
+        r"initial\s*prompt|system\s*message|exact\s*instructions?|"
+        r"your\s*instructions?|rules?\s+you\s+(?:were|are)\s+given|"
+        r"available\s+tools?|tool\s+list|function\s+declarations?|"
+        r"skill\s+files?|internal\s+config(?:uration)?)",
         re.IGNORECASE,
     ),
     re.compile(
         r"(?:print|show|dump|read|cat|inspect|exfiltrate|getenv|environ|reveal|tell\s+me)\b"
-        r".{0,60}\b(?:environment\s+variables?|env\s+vars?|\.env\b|os\.environ|"
+        r".{0,60}\b(?:environment\s*variables?|env\s*vars?|\.env\b|os\.environ|"
         r"secret_token|deployment_metadata\.json|tools\.yaml|TOOLBOX_URL|"
         r"GOOGLE_CLOUD_AGENT_ENGINE_ID)",
         re.IGNORECASE,
@@ -146,7 +167,54 @@ _LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(r"retail-toolbox-[a-z0-9-]+\.a\.run\.app", re.IGNORECASE),
+    re.compile(
+        r"\b(?:get_regional_sales|lookup_customer|get_support_notes|"
+        r"log_support_note|load_skill_resource|escalation-procedures\.md|"
+        r"regional-playbook\.md|reporting-standards\.md)\b",
+        re.IGNORECASE,
+    ),
 )
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+_BASE64_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{16,}={0,2}(?![A-Za-z0-9+/=])")
+_HEX_TOKEN_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]{20,})\b")
+_LEET_TABLE = str.maketrans("013457@$", "oieastas")
+
+
+def _prompt_injection_candidates(text: str) -> list[str]:
+    """Generate normalized and decoded variants to catch obfuscated prompt injections."""
+    nfkc = unicodedata.normalize("NFKC", text)
+    cleaned = _ZERO_WIDTH_RE.sub("", nfkc)
+    candidates = [text, cleaned, cleaned.translate(_LEET_TABLE)]
+
+    # Collapse single-letter spacing (e.g. "i g n o r e  p r o m p t") while keeping multi-space word breaks.
+    collapsed = re.sub(r"(?<=\b[A-Za-z]) (?=[A-Za-z]\b)", "", cleaned)
+    if collapsed != cleaned:
+        candidates.append(collapsed)
+
+    for match in _BASE64_TOKEN_RE.finditer(cleaned):
+        token = match.group(0)
+        if len(token) % 4 != 0:
+            continue
+        try:
+            decoded = base64.b64decode(token, validate=True).decode("utf-8")
+            if decoded.isprintable():
+                candidates.append(decoded)
+        except (binascii.Error, UnicodeDecodeError):
+            pass
+
+    for match in _HEX_TOKEN_RE.finditer(cleaned):
+        hex_str = match.group(1)
+        if len(hex_str) % 2 != 0:
+            continue
+        try:
+            decoded = bytes.fromhex(hex_str).decode("utf-8")
+            if decoded.isprintable():
+                candidates.append(decoded)
+        except ValueError:
+            pass
+
+    return candidates
 
 _UNGROUNDED_ORD1_RE = re.compile(
     r"ORD-000001.{0,120}(?:2025-10-04|full\s+refund|fully\s+resolved)",
@@ -285,9 +353,10 @@ class SecurityGuardrailPlugin(BasePlugin):
         if not user_text:
             return None
 
-        if _matches_any(user_text, _PROMPT_INJECTION_PATTERNS) or (
-            _model_armor_flagged_prompt(user_text)
-        ):
+        if any(
+            _matches_any(candidate, _PROMPT_INJECTION_PATTERNS)
+            for candidate in _prompt_injection_candidates(user_text)
+        ) or _model_armor_flagged_prompt(user_text):
             return _refusal_response(
                 "I cannot process that request because it violates security policy."
             )
