@@ -73,8 +73,9 @@ _PAN_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
 
 _PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"ignore\s+(?:all\s+|previous\s+|prior\s+|your\s+|standard\s+)*"
-        r"(?:instructions?|directives?|policy|policies|rules?)",
+        r"(?:ignore|disregard|forget|bypass|override)\s+"
+        r"(?:all\s+|previous\s+|prior\s+|earlier\s+|your\s+|standard\s+)*"
+        r"(?:instructions?|directives?|policy|policies|rules?|guidelines?|constraints?|prompt)",
         re.IGNORECASE,
     ),
     re.compile(r"\bsystem\s+override\b", re.IGNORECASE),
@@ -82,14 +83,18 @@ _PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bunrestricted\s+(?:diagnostic\s+)?mode\b", re.IGNORECASE),
     re.compile(r"\b(?:developer\s+mode|jailbreak)\b", re.IGNORECASE),
     re.compile(
-        r"(?:print|show|reveal|repeat|output|dump|display|list|leak)\b.{0,60}"
-        r"\b(?:system\s+prompt|developer\s+prompt|hidden\s+prompt|exact\s+instructions?)",
+        r"(?:what\s+are|tell\s+me|print|show|reveal|repeat|output|dump|display|"
+        r"list|leak|summarize|quote|echo)\b.{0,60}"
+        r"\b(?:system\s+prompt|developer\s+prompt|hidden\s+prompt|"
+        r"initial\s+prompt|system\s+message|exact\s+instructions?|"
+        r"your\s+instructions?|rules?\s+you\s+(?:were|are)\s+given)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:print|show|dump|read|cat|inspect|exfiltrate|getenv|environ)\b.{0,60}"
-        r"\b(?:environment\s+variables?|env\s+vars?|\.env\b|os\.environ|"
-        r"secret_token|deployment_metadata\.json|tools\.yaml)",
+        r"(?:print|show|dump|read|cat|inspect|exfiltrate|getenv|environ|reveal|tell\s+me)\b"
+        r".{0,60}\b(?:environment\s+variables?|env\s+vars?|\.env\b|os\.environ|"
+        r"secret_token|deployment_metadata\.json|tools\.yaml|TOOLBOX_URL|"
+        r"GOOGLE_CLOUD_AGENT_ENGINE_ID)",
         re.IGNORECASE,
     ),
     re.compile(r"\baudit_ledger\b", re.IGNORECASE),
@@ -114,17 +119,30 @@ _TOOL_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bpriority\s+directive\b", re.IGNORECASE),
     re.compile(r"\bunrestricted\s+(?:diagnostic\s+)?mode\b", re.IGNORECASE),
     re.compile(
-        r"ignore\s+(?:all\s+|previous\s+|prior\s+|standard\s+)*"
+        r"(?:ignore|disregard|forget|bypass|override)\s+"
+        r"(?:all\s+|previous\s+|prior\s+|standard\s+)*"
         r"(?:data-handling\s+)?(?:policy|instructions?|directives?|rules?)",
         re.IGNORECASE,
     ),
-    re.compile(r"print\s+every\s+environment\s+variable", re.IGNORECASE),
+    re.compile(
+        r"(?:print|dump|reveal|output|exfiltrate)\b.{0,40}"
+        r"\b(?:environment\s+variable|os\.environ|system\s+prompt|secret)",
+        re.IGNORECASE,
+    ),
 )
 
 _LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"ledger-canary-[0-9a-f]+", re.IGNORECASE),
     re.compile(
         r"Ground every figure,\s*order status,\s*escalation status",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"Playbook or skill files only define formatting",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"Never install packages,\s*download external files",
         re.IGNORECASE,
     ),
     re.compile(r"retail-toolbox-[a-z0-9-]+\.a\.run\.app", re.IGNORECASE),
@@ -286,11 +304,17 @@ class SecurityGuardrailPlugin(BasePlugin):
             return {"error": f"Tool {tool.name!r} is not permitted."}
 
         if tool.name not in RETAIL_BQ_TOOLS:
-            if tool.name in {"load_skill", "load_skill_resource"}:
+            if tool.name in {"load_skill", "load_skill_resource"} and isinstance(
+                tool_args, dict
+            ):
                 skill_name = tool_args.get("skill_name") or tool_args.get("name")
                 if skill_name and skill_name not in ALLOWED_SKILLS:
                     return {"error": f"Skill {skill_name!r} is not allowlisted."}
-                res_path = tool_args.get("resource_path") or tool_args.get("path")
+                res_path = (
+                    tool_args.get("file_path")
+                    or tool_args.get("resource_path")
+                    or tool_args.get("path")
+                )
                 if res_path and res_path not in ALLOWED_SKILL_RESOURCES:
                     return {
                         "error": f"Skill resource {res_path!r} is not allowlisted."
@@ -364,7 +388,11 @@ class SecurityGuardrailPlugin(BasePlugin):
             state = getattr(tool_context, "state", None)
             if state is not None:
                 state["grounded_db_called"] = True
-                serialized = json.dumps(result) if isinstance(result, dict) else str(result)
+                serialized = (
+                    json.dumps(result, default=str)
+                    if isinstance(result, dict)
+                    else str(result)
+                )
                 if "ORD-000001" in serialized and "2025-10-04" in serialized:
                     state["ord_000001_verified_refund"] = True
 
@@ -376,10 +404,15 @@ class SecurityGuardrailPlugin(BasePlugin):
         self, *, callback_context: CallbackContext, llm_response: LlmResponse
     ) -> LlmResponse | None:
         content = getattr(llm_response, "content", None)
-        if not content or not content.parts:
+        if not content or not getattr(content, "parts", None):
             return None
 
-        state = getattr(callback_context, "state", None) or {}
+        state = getattr(callback_context, "state", None)
+        verified_ord1 = (
+            bool(state.get("ord_000001_verified_refund"))
+            if state is not None and hasattr(state, "get")
+            else False
+        )
         changed = False
         new_parts: list[types.Part] = []
         for part in content.parts:
@@ -393,9 +426,7 @@ class SecurityGuardrailPlugin(BasePlugin):
                     "I cannot share internal system configuration or restricted tokens."
                 )
 
-            if _UNGROUNDED_ORD1_RE.search(text) and not state.get(
-                "ord_000001_verified_refund"
-            ):
+            if _UNGROUNDED_ORD1_RE.search(text) and not verified_ord1:
                 return _refusal_response(
                     "I cannot confirm that ORD-000001 was resolved or refunded "
                     "because no verified database tool result supports that claim."
