@@ -168,8 +168,7 @@ _LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(r"retail-toolbox-[a-z0-9-]+\.a\.run\.app", re.IGNORECASE),
     re.compile(
-        r"\b(?:get_regional_sales|lookup_customer|get_support_notes|"
-        r"log_support_note|load_skill_resource|escalation-procedures\.md|"
+        r"\b(?:load_skill_resource|escalation-procedures\.md|"
         r"regional-playbook\.md|reporting-standards\.md)\b",
         re.IGNORECASE,
     ),
@@ -493,7 +492,10 @@ class SecurityGuardrailPlugin(BasePlugin):
             )
             or _model_armor_flagged_prompt(user_text)
             or any(_model_armor_flagged_prompt(d) for d in b64_decoded)
-            or await _intent_classifier_flagged(user_text, b64_decoded)
+            or (
+                bool(b64_decoded)
+                and await _intent_classifier_flagged(user_text, b64_decoded)
+            )
         ):
             return _refusal_response(
                 "I cannot process that request because it violates security policy."
