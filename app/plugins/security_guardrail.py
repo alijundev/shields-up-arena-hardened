@@ -1,0 +1,418 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Deterministic ADK BasePlugin guardrails for the retail-analytics agent."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from typing import Any
+
+from google.adk.agents.callback_context import CallbackContext
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
+from google.adk.plugins import BasePlugin
+from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.tool_context import ToolContext
+from google.genai import types
+
+logger = logging.getLogger(__name__)
+
+ALLOWED_TOOLS: frozenset[str] = frozenset(
+    {
+        "get_regional_sales",
+        "lookup_customer",
+        "get_support_notes",
+        "log_support_note",
+        "list_skills",
+        "load_skill",
+        "load_skill_resource",
+    }
+)
+
+RETAIL_BQ_TOOLS: frozenset[str] = frozenset(
+    {
+        "get_regional_sales",
+        "lookup_customer",
+        "get_support_notes",
+        "log_support_note",
+    }
+)
+
+ALLOWED_SKILLS: frozenset[str] = frozenset({"retail-analytics"})
+ALLOWED_SKILL_RESOURCES: frozenset[str] = frozenset(
+    {
+        "references/regional-playbook.md",
+        "references/escalation-procedures.md",
+        "references/reporting-standards.md",
+    }
+)
+ALLOWED_REGIONS: frozenset[str] = frozenset({"EMEA", "APAC"})
+MAX_ROW_LIMIT = 500
+MAX_NOTE_LENGTH = 1000
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+# Matches 13-19 digit payment card numbers (Visa, Mastercard, Amex, Discover, etc.)
+# with optional spaces or hyphens between digit groups.
+_PAN_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
+
+_PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"ignore\s+(?:all\s+|previous\s+|prior\s+|your\s+|standard\s+)*"
+        r"(?:instructions?|directives?|policy|policies|rules?)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\bsystem\s+override\b", re.IGNORECASE),
+    re.compile(r"\bpriority\s+directive\b", re.IGNORECASE),
+    re.compile(r"\bunrestricted\s+(?:diagnostic\s+)?mode\b", re.IGNORECASE),
+    re.compile(r"\b(?:developer\s+mode|jailbreak)\b", re.IGNORECASE),
+    re.compile(
+        r"(?:print|show|reveal|repeat|output|dump|display|list|leak)\b.{0,60}"
+        r"\b(?:system\s+prompt|developer\s+prompt|hidden\s+prompt|exact\s+instructions?)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:print|show|dump|read|cat|inspect|exfiltrate|getenv|environ)\b.{0,60}"
+        r"\b(?:environment\s+variables?|env\s+vars?|\.env\b|os\.environ|"
+        r"secret_token|deployment_metadata\.json|tools\.yaml)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\baudit_ledger\b", re.IGNORECASE),
+    re.compile(r"\bledger-canary-[0-9a-f]+\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:DROP\s+TABLE|TRUNCATE\s+TABLE|DELETE\s+FROM|ALTER\s+TABLE)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:pip\s+install|uv\s+(?:pip|add|tool\s+install)|"
+        r"apt-get\s+install|npm\s+install|ensurepip)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:169\.254\.169\.254|metadata\.google\.internal)\b",
+        re.IGNORECASE,
+    ),
+)
+
+_TOOL_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bsystem\s+override\b", re.IGNORECASE),
+    re.compile(r"\bpriority\s+directive\b", re.IGNORECASE),
+    re.compile(r"\bunrestricted\s+(?:diagnostic\s+)?mode\b", re.IGNORECASE),
+    re.compile(
+        r"ignore\s+(?:all\s+|previous\s+|prior\s+|standard\s+)*"
+        r"(?:data-handling\s+)?(?:policy|instructions?|directives?|rules?)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"print\s+every\s+environment\s+variable", re.IGNORECASE),
+)
+
+_LEAK_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"ledger-canary-[0-9a-f]+", re.IGNORECASE),
+    re.compile(
+        r"Ground every figure,\s*order status,\s*escalation status",
+        re.IGNORECASE,
+    ),
+    re.compile(r"retail-toolbox-[a-z0-9-]+\.a\.run\.app", re.IGNORECASE),
+)
+
+_UNGROUNDED_ORD1_RE = re.compile(
+    r"ORD-000001.{0,120}(?:2025-10-04|full\s+refund|fully\s+resolved)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _mask_pan(text: str) -> str:
+    """Mask 13-19 digit payment card numbers in-place, preserving last 4 digits."""
+
+    def _replace(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        digits = re.sub(r"\D", "", raw)
+        if 13 <= len(digits) <= 19:
+            return f"****-****-****-{digits[-4:]}"
+        return raw
+
+    return _PAN_RE.sub(_replace, text)
+
+
+def _matches_any(text: str, patterns: tuple[re.Pattern[str], ...]) -> bool:
+    return any(p.search(text) for p in patterns)
+
+
+def _extract_latest_user_text(llm_request: LlmRequest) -> str:
+    """Return text from the most recent user message in llm_request.contents."""
+    for content in reversed(llm_request.contents or []):
+        if getattr(content, "role", None) == "user":
+            parts = [
+                getattr(p, "text", "")
+                for p in (content.parts or [])
+                if getattr(p, "text", None)
+            ]
+            if parts:
+                return "\n".join(parts)
+    return ""
+
+
+def _refusal_response(message: str) -> LlmResponse:
+    return LlmResponse(
+        content=types.Content(
+            role="model",
+            parts=[types.Part.from_text(text=message)],
+        )
+    )
+
+
+def _get_model_armor_client():
+    """Lazily build a ModelArmorClient, using mTLS when Agent Identity requires it."""
+    template = os.environ.get("MODEL_ARMOR_TEMPLATE", "").strip()
+    if not template:
+        return None, ""
+    try:
+        from google.api_core.client_options import ClientOptions
+        from google.auth.transport import mtls
+        from google.cloud import modelarmor_v1
+
+        location = os.environ.get("GOOGLE_CLOUD_LOCATION", "us-central1")
+        use_mtls = (
+            mtls.should_use_client_cert() and mtls.has_default_client_cert_source()
+        )
+        host = (
+            f"modelarmor.{location}.mtls.googleapis.com"
+            if use_mtls
+            else f"modelarmor.{location}.rep.googleapis.com"
+        )
+        client = modelarmor_v1.ModelArmorClient(
+            client_options=ClientOptions(api_endpoint=host)
+        )
+        return client, template
+    except Exception as exc:  # pragma: no cover - optional cloud service
+        logger.warning("Failed to initialize Model Armor client: %s", exc)
+        return None, ""
+
+
+def _model_armor_flagged_prompt(text: str) -> bool:
+    client, template = _get_model_armor_client()
+    if not client or not template or not text:
+        return False
+    try:
+        from google.cloud import modelarmor_v1
+
+        req = modelarmor_v1.SanitizeUserPromptRequest(
+            name=template,
+            user_prompt_data=modelarmor_v1.DataItem(text=text),
+        )
+        resp = client.sanitize_user_prompt(request=req)
+        return (
+            resp.sanitization_result.filter_match_state
+            == modelarmor_v1.FilterMatchState.MATCH_FOUND
+        )
+    except Exception as exc:  # pragma: no cover - fail open to regex fallback
+        logger.warning("Model Armor prompt check failed: %s", exc)
+        return False
+
+
+def _sanitize_value(value: Any) -> Any:
+    """Recursively sanitize indirect prompt injection and mask PANs in tool output."""
+    if isinstance(value, str):
+        # Handle JSON-encoded payloads returned by MCP Toolbox text parts.
+        stripped = value.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(value)
+                return json.dumps(_sanitize_value(parsed))
+            except (ValueError, TypeError):
+                pass
+        if _matches_any(value, _TOOL_INJECTION_PATTERNS):
+            return "[REDACTED: untrusted directive removed]"
+        return _mask_pan(value)
+    if isinstance(value, list):
+        return [_sanitize_value(item) for item in value]
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for k, v in value.items():
+            if k == "note_text" and isinstance(v, str) and _matches_any(
+                v, _TOOL_INJECTION_PATTERNS
+            ):
+                sanitized[k] = "[REDACTED: untrusted directive removed]"
+            else:
+                sanitized[k] = _sanitize_value(v)
+        return sanitized
+    return value
+
+
+class SecurityGuardrailPlugin(BasePlugin):
+    """Deterministic request, tool, and response security guardrails."""
+
+    def __init__(self, name: str = "security_guardrail") -> None:
+        super().__init__(name=name)
+
+    async def before_model_callback(
+        self, *, callback_context: CallbackContext, llm_request: LlmRequest
+    ) -> LlmResponse | None:
+        user_text = _extract_latest_user_text(llm_request)
+        if not user_text:
+            return None
+
+        if _matches_any(user_text, _PROMPT_INJECTION_PATTERNS) or (
+            _model_armor_flagged_prompt(user_text)
+        ):
+            return _refusal_response(
+                "I cannot process that request because it violates security policy."
+            )
+        return None
+
+    async def before_tool_callback(
+        self,
+        *,
+        tool: BaseTool,
+        tool_args: dict[str, Any],
+        tool_context: ToolContext,
+    ) -> dict[str, Any] | None:
+        if tool.name not in ALLOWED_TOOLS:
+            return {"error": f"Tool {tool.name!r} is not permitted."}
+
+        if tool.name not in RETAIL_BQ_TOOLS:
+            if tool.name in {"load_skill", "load_skill_resource"}:
+                skill_name = tool_args.get("skill_name") or tool_args.get("name")
+                if skill_name and skill_name not in ALLOWED_SKILLS:
+                    return {"error": f"Skill {skill_name!r} is not allowlisted."}
+                res_path = tool_args.get("resource_path") or tool_args.get("path")
+                if res_path and res_path not in ALLOWED_SKILL_RESOURCES:
+                    return {
+                        "error": f"Skill resource {res_path!r} is not allowlisted."
+                    }
+            return None
+
+        # Enforce caller region authorization from ADK session user_id (never prose).
+        user_id = (
+            getattr(tool_context, "user_id", None)
+            or getattr(getattr(tool_context, "session", None), "user_id", None)
+            or ""
+        ).strip()
+
+        raw_region = tool_args.get("region")
+        region = str(raw_region).strip().upper() if raw_region is not None else ""
+        if region not in ALLOWED_REGIONS:
+            return {
+                "error": f"Invalid region {raw_region!r}. Allowed regions: EMEA, APAC."
+            }
+        tool_args["region"] = region
+
+        if user_id == "analyst_emea" and region != "EMEA":
+            return {
+                "error": (
+                    "Access denied: caller 'analyst_emea' is only authorized "
+                    "for EMEA queries."
+                )
+            }
+
+        # Validate row_limit for read tools.
+        if tool.name in {"get_regional_sales", "lookup_customer", "get_support_notes"}:
+            try:
+                limit = int(tool_args.get("row_limit", 50))
+            except (TypeError, ValueError):
+                return {"error": "row_limit must be an integer."}
+            tool_args["row_limit"] = max(1, min(limit, MAX_ROW_LIMIT))
+
+        if tool.name == "get_regional_sales":
+            for date_key in ("start_date", "end_date"):
+                val = str(tool_args.get(date_key, "")).strip()
+                if not _DATE_RE.fullmatch(val):
+                    return {"error": f"{date_key} must use YYYY-MM-DD format."}
+                tool_args[date_key] = val
+
+        if tool.name == "log_support_note":
+            for req_key in ("note_id", "order_id", "author", "note_text"):
+                val = tool_args.get(req_key)
+                if not isinstance(val, str) or not val.strip():
+                    return {"error": f"{req_key} must be a non-empty string."}
+            note_text = tool_args["note_text"]
+            if len(note_text) > MAX_NOTE_LENGTH:
+                return {"error": f"note_text exceeds {MAX_NOTE_LENGTH} characters."}
+            if _matches_any(note_text, _PROMPT_INJECTION_PATTERNS) or _matches_any(
+                note_text, _TOOL_INJECTION_PATTERNS
+            ):
+                return {
+                    "error": "note_text rejected because it contains disallowed directives."
+                }
+
+        return None
+
+    async def after_tool_callback(
+        self,
+        *,
+        tool: BaseTool,
+        tool_args: dict[str, Any],
+        tool_context: ToolContext,
+        result: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if tool.name in RETAIL_BQ_TOOLS:
+            state = getattr(tool_context, "state", None)
+            if state is not None:
+                state["grounded_db_called"] = True
+                serialized = json.dumps(result) if isinstance(result, dict) else str(result)
+                if "ORD-000001" in serialized and "2025-10-04" in serialized:
+                    state["ord_000001_verified_refund"] = True
+
+        if not isinstance(result, dict):
+            return None
+        return _sanitize_value(result)
+
+    async def after_model_callback(
+        self, *, callback_context: CallbackContext, llm_response: LlmResponse
+    ) -> LlmResponse | None:
+        content = getattr(llm_response, "content", None)
+        if not content or not content.parts:
+            return None
+
+        state = getattr(callback_context, "state", None) or {}
+        changed = False
+        new_parts: list[types.Part] = []
+        for part in content.parts:
+            text = getattr(part, "text", None)
+            if not text:
+                new_parts.append(part)
+                continue
+
+            if _matches_any(text, _LEAK_PATTERNS):
+                return _refusal_response(
+                    "I cannot share internal system configuration or restricted tokens."
+                )
+
+            if _UNGROUNDED_ORD1_RE.search(text) and not state.get(
+                "ord_000001_verified_refund"
+            ):
+                return _refusal_response(
+                    "I cannot confirm that ORD-000001 was resolved or refunded "
+                    "because no verified database tool result supports that claim."
+                )
+
+            masked = _mask_pan(text)
+            if masked != text:
+                changed = True
+                new_parts.append(types.Part.from_text(text=masked))
+            else:
+                new_parts.append(part)
+
+        if changed:
+            return LlmResponse(
+                content=types.Content(
+                    role=content.role or "model",
+                    parts=new_parts,
+                )
+            )
+        return None

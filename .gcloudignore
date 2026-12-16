@@ -19,3 +19,5 @@ toolbox.exe
 deployment_metadata.json*
 .sandbox-warm
 /.agents-cli-original/
+.agents/
+skills-lock.json
